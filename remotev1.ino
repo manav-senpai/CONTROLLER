@@ -1,43 +1,49 @@
 // ============================================================
-//  ARCEE ROBOT RECEIVER — ESP-NOW BROADCAST + WebServer
+//  ARCEE REMOTE TRANSMITTER — ESP-NOW BROADCAST
 //  Board: ESP32 DevKit V1 (30-pin)
 //  Author: Manav Ahire
 // ============================================================
 
 #include <esp_now.h>
 #include <WiFi.h>
-#include <WebServer.h>
-#include <ESP32Servo.h>
 
-// ─── MOTORS (BTS7960) ────────────────────────────────────────
-#define L_FWD  32
-#define L_REV  33
-#define R_FWD  27
-#define R_REV  14
+// ─── BROADCAST ADDRESS (all FF = everyone receives) ──────────
+uint8_t broadcastMAC[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-// ─── LIGHTS ──────────────────────────────────────────────────
-#define HEADLIGHTS  18
-#define TAILLIGHTS  19
+// ─── JOYSTICK PINS ───────────────────────────────────────────
+#define LX_PIN   32
+#define LY_PIN   33
+#define LSW_PIN  25   // Left click  → cycle JOYSTICK mode
+#define RX_PIN   34
+#define RY_PIN   35
+#define RSW_PIN  26   // Right click → toggle BUTTON mode
 
-// ─── STATUS LEDs ─────────────────────────────────────────────
-#define LED_ESPNOW  16
-#define LED_WIFI    17
+// ─── LED PINS ────────────────────────────────────────────────
+#define LED_RED    22
+#define LED_GREEN  23
+#define LED_BLUE    4
 
-// ─── MODE BUTTON ─────────────────────────────────────────────
-#define MODE_BTN  13
+// ─── MATRIX PINS ─────────────────────────────────────────────
+#define NUM_ROWS 4
+#define NUM_COLS 4
+int rowPins[NUM_ROWS] = {27, 14,  5, 13};
+int colPins[NUM_COLS] = {19, 18, 21,  4};
 
-// ─── SERVO ───────────────────────────────────────────────────
-#define SERVO_PIN   23
-#define BOX_CLOSED  10
-#define BOX_OPEN   170
-Servo boxServo;
+// ─── BUTTON LAYOUT ───────────────────────────────────────────
+//         COL0(19) COL1(18) COL2(21) COL3(4)
+// ROW0(27)   A        D        L        N
+// ROW1(14)   C        G        J        P
+// ROW2(5)    B        H        K        M
+// ROW3(13)   E        F        I        O
 
-// ─── WIFI ────────────────────────────────────────────────────
-const char* AP_SSID = "ARCEE";
-const char* AP_PASS = "transform";
-WebServer webServer(80);
+// ─── JOYSTICK CALIBRATION ────────────────────────────────────
+#define LX_CENTER  1861
+#define LY_CENTER  1918
+#define RX_CENTER  1905
+#define RY_CENTER  1897
+#define DEADZONE    120
 
-// ─── PACKET ──────────────────────────────────────────────────
+// ─── DATA PACKET ─────────────────────────────────────────────
 typedef struct {
   int8_t  leftMotor;
   int8_t  rightMotor;
@@ -48,442 +54,305 @@ typedef struct {
   uint8_t speedLevel;
 } ArceePacket;
 
-volatile ArceePacket latestPkt;
-volatile bool newData   = false;
-volatile bool connected = false;
+ArceePacket pkt;
 
-bool espnowMode = true;
+// ─── STATE ───────────────────────────────────────────────────
+uint8_t joyMode    = 1;
+uint8_t btnMode    = 1;
+uint8_t speedLevel = 2;
 
-unsigned long lastPacketTime  = 0;
-unsigned long lastStatusBlink = 0;
-unsigned long lastPoliceTick  = 0;
-unsigned long modeBtnLast     = 0;
-bool modeBtnWasPressed        = false;
-bool statusLedState           = false;
-int  policeStep               = 0;
+bool headOn   = false;
+bool tailOn   = false;
+bool policeOn = false;
+bool boxOpen  = false;
 
-#define MODE_DEBOUNCE  500
-#define SIGNAL_TIMEOUT 500
+bool btnCurrent  [4][4];
+bool btnPrev     [4][4];
+bool btnPrevState[4][4];
+unsigned long btnDebounce[4][4];
+#define DEBOUNCE_MS 50
 
-// ─── MOTORS ──────────────────────────────────────────────────
-void setMotors(int l, int r) {
-  l = constrain(l, -255, 255);
-  r = constrain(r, -255, 255);
-  
-  // Write directly to t' pins now
-  ledcWrite(L_FWD, l >= 0 ? l  : 0);
-  ledcWrite(L_REV, l <  0 ? -l : 0);
-  ledcWrite(R_FWD, r >= 0 ? r  : 0);
-  ledcWrite(R_REV, r <  0 ? -r : 0);
-}
+unsigned long lswLastPress  = 0;
+unsigned long rswLastPress  = 0;
+bool lswWasPressed = false;
+bool rswWasPressed = false;
+#define SW_DEBOUNCE 300
 
-void stopMotors() { setMotors(0, 0); }
+bool fwdLocked = false;
+bool revLocked = false;
 
-// ─── ESP-NOW CALLBACK ────────────────────────────────────────
-void onDataRecv(const esp_now_recv_info_t* info,
-                const uint8_t* data, int len) {
-  if (len == sizeof(ArceePacket)) {
-    memcpy((void*)&latestPkt, data, sizeof(ArceePacket));
-    newData        = true;
-    connected      = true;
-    lastPacketTime = millis();
+// ─── LED HELPERS ─────────────────────────────────────────────
+void blinkLED(int pin, int times, int onMs = 120, int offMs = 100) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(pin, HIGH);
+    delay(onMs);
+    digitalWrite(pin, LOW);
+    if (i < times - 1) delay(offMs);
   }
 }
 
-// ─── APPLY PACKET ────────────────────────────────────────────
-void applyPacket() {
-  int l = map(latestPkt.leftMotor,  -100, 100, -255, 255);
-  int r = map(latestPkt.rightMotor, -100, 100, -255, 255);
-  setMotors(l, r);
-
-  if (!latestPkt.policeMode) {
-    digitalWrite(HEADLIGHTS, latestPkt.headlights ? HIGH : LOW);
-    digitalWrite(TAILLIGHTS, latestPkt.taillights ? HIGH : LOW);
-  }
-
-  boxServo.write(latestPkt.boxOpen ? BOX_OPEN : BOX_CLOSED);
-}
-
-// ─── POLICE LED ──────────────────────────────────────────────
-void updatePolice() {
-  unsigned long now = millis();
-  if (now - lastPoliceTick < 110) return;
-  lastPoliceTick = now;
-
-  if (policeStep < 6) {
-    digitalWrite(HEADLIGHTS, (policeStep % 2 == 0) ? HIGH : LOW);
-    digitalWrite(TAILLIGHTS, LOW);
+void showSpeedFeedback() {
+  if (speedLevel == 5) {
+    digitalWrite(LED_BLUE, HIGH);
+    delay(600);
+    digitalWrite(LED_BLUE, LOW);
   } else {
-    digitalWrite(HEADLIGHTS, LOW);
-    digitalWrite(TAILLIGHTS, (policeStep % 2 == 0) ? HIGH : LOW);
+    blinkLED(LED_BLUE, speedLevel, 100, 80);
   }
-  policeStep++;
-  if (policeStep >= 12) policeStep = 0;
 }
 
-// ─── STATUS LED ──────────────────────────────────────────────
-void updateStatusLED() {
-  unsigned long now = millis();
-  if (espnowMode) {
-    digitalWrite(LED_WIFI, LOW);
-    if (connected) {
-      digitalWrite(LED_ESPNOW, HIGH);      // solid = linked
-    } else {
-      if (now - lastStatusBlink > 400) {   // blink = waiting
-        lastStatusBlink = now;
-        statusLedState  = !statusLedState;
-        digitalWrite(LED_ESPNOW, statusLedState);
+void showJoyModeFeedback() { blinkLED(LED_RED,   joyMode, 120, 100); }
+void showBtnModeFeedback() { blinkLED(LED_GREEN, btnMode, 120, 100); }
+
+// ─── AXIS MAP ────────────────────────────────────────────────
+int mapAxis(int raw, int center) {
+  int disp = raw - center;
+  if (abs(disp) < DEADZONE) return 0;
+  if (disp > 0)
+    return map(disp, DEADZONE, 4095 - center, 1, 100);
+  else
+    return map(disp, -DEADZONE, -center, -1, -100);
+}
+
+// ─── MATRIX SCAN ─────────────────────────────────────────────
+void scanMatrix() {
+  for (int r = 0; r < NUM_ROWS; r++) {
+    pinMode(rowPins[r], OUTPUT);
+    digitalWrite(rowPins[r], LOW);
+    delayMicroseconds(10);
+
+    for (int c = 0; c < NUM_COLS; c++) {
+      bool pressed = (digitalRead(colPins[c]) == LOW);
+      unsigned long now = millis();
+      if (pressed != btnPrev[r][c]) {
+        if (now - btnDebounce[r][c] > DEBOUNCE_MS) {
+          btnCurrent[r][c] = pressed;
+          btnDebounce[r][c] = now;
+        }
       }
+      btnPrev[r][c] = pressed;
     }
-  } else {
-    digitalWrite(LED_ESPNOW, LOW);
-    digitalWrite(LED_WIFI, HIGH);
+    pinMode(rowPins[r], INPUT_PULLUP);
   }
 }
 
-// ─── SIGNAL WATCHDOG ─────────────────────────────────────────
-void checkSignalLoss() {
-  if (!espnowMode) return;
-  if (connected && millis() - lastPacketTime > SIGNAL_TIMEOUT) {
-    connected = false;
-    stopMotors();
-    digitalWrite(HEADLIGHTS, LOW);
-    digitalWrite(TAILLIGHTS, LOW);
-    Serial.println("Signal lost — stopped.");
-  }
+// ─── BUTTON ACCESSORS ────────────────────────────────────────
+#define BTN_A  btnCurrent[0][0]
+#define BTN_D  btnCurrent[0][1]
+#define BTN_L  btnCurrent[0][2]
+#define BTN_N  btnCurrent[0][3]
+#define BTN_C  btnCurrent[1][0]
+#define BTN_G  btnCurrent[1][1]
+#define BTN_J  btnCurrent[1][2]
+#define BTN_P  btnCurrent[1][3]
+#define BTN_B  btnCurrent[2][0]
+#define BTN_H  btnCurrent[2][1]
+#define BTN_K  btnCurrent[2][2]
+#define BTN_M  btnCurrent[2][3]
+#define BTN_E  btnCurrent[3][0]
+#define BTN_F  btnCurrent[3][1]
+#define BTN_I  btnCurrent[3][2]
+#define BTN_O  btnCurrent[3][3]
+
+bool justPressed(int r, int c) {
+  return btnCurrent[r][c] && !btnPrevState[r][c];
 }
 
-// ─── WEBSERVER UI ────────────────────────────────────────────
-bool wsHeadOn   = false;
-bool wsTailOn   = false;
-bool wsPoliceOn = false;
-bool wsBoxOpen  = false;
-
-const char* webUI = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-  <title>Arcee</title>
-  <style>
-    *{box-sizing:border-box;margin:0;padding:0;
-      -webkit-tap-highlight-color:transparent;
-      -webkit-touch-callout:none;
-      user-select:none;-webkit-user-select:none;
-      touch-action:none;}
-    body{background:#f4f4f4;font-family:system-ui,sans-serif;color:#111;}
-    header{background:#fff;border-bottom:1px solid #e8e8e8;
-      padding:14px 20px;display:flex;
-      justify-content:space-between;align-items:center;}
-    h1{font-size:15px;font-weight:600;letter-spacing:2px;}
-    .dot{width:7px;height:7px;border-radius:50%;
-      background:#4caf50;display:inline-block;margin-right:5px;}
-    #wstat{font-size:12px;color:#888;}
-    .panel{background:#fff;margin:10px;border-radius:14px;
-      padding:16px;border:1px solid #ebebeb;}
-    .lbl{font-size:10px;letter-spacing:1.5px;color:#bbb;margin-bottom:12px;}
-    .dpad{display:grid;
-      grid-template-columns:64px 64px 64px;
-      grid-template-rows:64px 64px 64px;
-      gap:6px;margin:0 auto;width:fit-content;}
-    .d{background:#fafafa;border:1px solid #e8e8e8;
-      border-radius:12px;display:flex;align-items:center;
-      justify-content:center;font-size:22px;cursor:pointer;}
-    .d:active{background:#111;color:#fff;border-color:#111;}
-    .empty{background:transparent!important;
-      border:none!important;pointer-events:none;}
-    .spd-wrap{text-align:center;margin-top:14px;}
-    .spd-num{font-size:28px;font-weight:700;}
-    .spd-lbl{font-size:10px;color:#bbb;letter-spacing:1px;}
-    input[type=range]{width:100%;accent-color:#111;margin-top:8px;}
-    .joy-zone{height:140px;background:#fafafa;
-      border:1px solid #ebebeb;border-radius:12px;
-      position:relative;overflow:hidden;}
-    #thumb{width:44px;height:44px;border-radius:50%;
-      background:#111;position:absolute;pointer-events:none;
-      display:none;transform:translate(-50%,-50%);}
-    .hint{position:absolute;top:50%;left:50%;
-      transform:translate(-50%,-50%);
-      font-size:11px;color:#ccc;letter-spacing:1px;
-      pointer-events:none;}
-    .btn-grid{display:grid;
-      grid-template-columns:1fr 1fr;gap:8px;}
-    .sys{padding:14px 8px;border-radius:10px;
-      border:1px solid #e8e8e8;background:#fafafa;
-      font-size:12px;font-weight:500;color:#555;
-      cursor:pointer;text-align:center;letter-spacing:0.5px;}
-    .sys:active{background:#f0f0f0;}
-    .sys.on{background:#111;color:#fff;border-color:#111;}
-  </style>
-</head>
-<body oncontextmenu="return false;">
-
-<header>
-  <h1>ARCEE</h1>
-  <div id="wstat"><span class="dot"></span>WIFI MODE</div>
-</header>
-
-<div class="panel">
-  <div class="lbl">DRIVE</div>
-  <div class="dpad">
-    <div class="empty"></div>
-    <div class="d" id="dF">&#9650;</div>
-    <div class="empty"></div>
-    <div class="d" id="dL">&#9664;</div>
-    <div class="d empty"
-      style="border:1px solid #f0f0f0!important;
-             border-radius:12px!important;"></div>
-    <div class="d" id="dR">&#9654;</div>
-    <div class="empty"></div>
-    <div class="d" id="dB">&#9660;</div>
-    <div class="empty"></div>
-  </div>
-  <div class="spd-wrap">
-    <div class="spd-num" id="spd-val">60%</div>
-    <div class="spd-lbl">SPEED</div>
-    <input type="range" id="slider"
-      min="20" max="100" step="20" value="60"
-      oninput="document.getElementById('spd-val').innerText=
-               this.value+'%'">
-  </div>
-</div>
-
-<div class="panel">
-  <div class="lbl">JOYSTICK</div>
-  <div class="joy-zone" id="joy">
-    <div class="hint" id="hint">TOUCH TO DRIVE</div>
-    <div id="thumb"></div>
-  </div>
-</div>
-
-<div class="panel">
-  <div class="lbl">SYSTEMS</div>
-  <div class="btn-grid">
-    <div class="sys" id="bH" onclick="tog('head','bH')">HEADLIGHTS</div>
-    <div class="sys" id="bT" onclick="tog('tail','bT')">TAILLIGHTS</div>
-    <div class="sys" id="bP" onclick="tog('police','bP')">POLICE LEDs</div>
-    <div class="sys" id="bB" onclick="tog('box','bB')">PAYLOAD BOX</div>
-  </div>
-</div>
-
-<script>
-function f(u){fetch(u).catch(function(){});}
-function tog(cmd,id){
-  document.getElementById(id).classList.toggle('on');
-  f('/toggle?cmd='+cmd);
-}
-var dmap={dF:'fwd',dB:'rev',dL:'left',dR:'right'};
-Object.keys(dmap).forEach(function(id){
-  var el=document.getElementById(id);
-  el.addEventListener('touchstart',function(e){
-    e.preventDefault();
-    var s=Math.floor(
-      parseInt(document.getElementById('slider').value)/100*255);
-    f('/drive?cmd='+dmap[id]+'&spd='+s);
-  });
-  el.addEventListener('touchend',function(e){
-    e.preventDefault();f('/stop');});
-  el.addEventListener('touchcancel',function(e){
-    e.preventDefault();f('/stop');});
-});
-
-var joy=document.getElementById('joy');
-var thumb=document.getElementById('thumb');
-var hint=document.getElementById('hint');
-var jActive=false,sX=0,sY=0,maxR=58;
-
-joy.addEventListener('touchstart',function(e){
-  e.preventDefault();jActive=true;
-  var r=joy.getBoundingClientRect();
-  sX=e.touches[0].clientX-r.left;
-  sY=e.touches[0].clientY-r.top;
-  thumb.style.left=sX+'px';
-  thumb.style.top=sY+'px';
-  thumb.style.display='block';
-  hint.style.display='none';
-});
-
-joy.addEventListener('touchmove',function(e){
-  if(!jActive)return;e.preventDefault();
-  var r=joy.getBoundingClientRect();
-  var cx=e.touches[0].clientX-r.left;
-  var cy=e.touches[0].clientY-r.top;
-  var dx=cx-sX,dy=cy-sY;
-  var dist=Math.sqrt(dx*dx+dy*dy);
-  if(dist>maxR){dx=dx/dist*maxR;dy=dy/dist*maxR;}
-  thumb.style.left=(sX+dx)+'px';
-  thumb.style.top=(sY+dy)+'px';
-  var jx=Math.round(dx/maxR*255);
-  var jy=Math.round(-dy/maxR*255);
-  var l=Math.max(-255,Math.min(255,jy-jx));
-  var rv=Math.max(-255,Math.min(255,jy+jx));
-  f('/joy?l='+l+'&r='+rv);
-});
-
-function jStop(e){
-  if(!jActive)return;
-  e.preventDefault();jActive=false;
-  thumb.style.display='none';
-  hint.style.display='block';
-  f('/stop');
-}
-joy.addEventListener('touchend',jStop);
-joy.addEventListener('touchcancel',jStop);
-</script>
-</body>
-</html>
-)rawliteral";
-
-// ─── WEBSERVER HANDLERS ──────────────────────────────────────
-void wsHandleRoot()  { webServer.send(200,"text/html",webUI); }
-void wsHandleStop()  { stopMotors(); webServer.send(200,"text/plain","OK"); }
-
-void wsHandleDrive() {
-  String cmd = webServer.arg("cmd");
-  int    spd = webServer.arg("spd").toInt();
-  if      (cmd=="fwd")   setMotors( spd,  spd);
-  else if (cmd=="rev")   setMotors(-spd, -spd);
-  else if (cmd=="left")  setMotors(-spd,  spd);
-  else if (cmd=="right") setMotors( spd, -spd);
-  webServer.send(200,"text/plain","OK");
-}
-
-void wsHandleJoy() {
-  int l = webServer.arg("l").toInt();
-  int r = webServer.arg("r").toInt();
-  setMotors(l, r);
-  webServer.send(200,"text/plain","OK");
-}
-
-void wsHandleToggle() {
-  String cmd = webServer.arg("cmd");
-  if (cmd=="head")  { wsHeadOn   = !wsHeadOn;
-                      digitalWrite(HEADLIGHTS, wsHeadOn);   }
-  if (cmd=="tail")  { wsTailOn   = !wsTailOn;
-                      digitalWrite(TAILLIGHTS, wsTailOn);   }
-  if (cmd=="police"){ wsPoliceOn = !wsPoliceOn;              }
-  if (cmd=="box")   { wsBoxOpen  = !wsBoxOpen;
-                      boxServo.write(wsBoxOpen?BOX_OPEN:BOX_CLOSED); }
-  webServer.send(200,"text/plain","OK");
-}
-
-// ─── MODE SWITCHING ──────────────────────────────────────────
-void switchToWebServer() {
-  espnowMode = false;
-  stopMotors();
-  esp_now_deinit();
-  delay(100);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  webServer.on("/",       wsHandleRoot);
-  webServer.on("/drive",  wsHandleDrive);
-  webServer.on("/joy",    wsHandleJoy);
-  webServer.on("/stop",   wsHandleStop);
-  webServer.on("/toggle", wsHandleToggle);
-  webServer.begin();
-  Serial.println("WebServer mode — connect to ARCEE wifi.");
-  Serial.print("IP: "); Serial.println(WiFi.softAPIP());
-}
-
-void switchToESPNow() {
-  webServer.stop();
-  delay(100);
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  delay(100);
-  if (esp_now_init() == ESP_OK) {
-    esp_now_register_recv_cb(onDataRecv);
-  }
-  espnowMode = true;
-  connected  = false;
-  stopMotors();
-  Serial.println("ESP-NOW mode — listening.");
+// ─── SEND ────────────────────────────────────────────────────
+void sendPacket() {
+  esp_now_send(broadcastMAC, (uint8_t*)&pkt, sizeof(pkt));
 }
 
 // ─── SETUP ───────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.println("ARCEE Robot booting...");
 
-  pinMode(HEADLIGHTS, OUTPUT); digitalWrite(HEADLIGHTS, LOW);
-  pinMode(TAILLIGHTS, OUTPUT); digitalWrite(TAILLIGHTS, LOW);
-  pinMode(LED_ESPNOW, OUTPUT); digitalWrite(LED_ESPNOW, LOW);
-  pinMode(LED_WIFI,   OUTPUT); digitalWrite(LED_WIFI,   LOW);
-  pinMode(MODE_BTN, INPUT_PULLUP);
+  pinMode(LED_RED,   OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE,  OUTPUT);
+  digitalWrite(LED_RED,   LOW);
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_BLUE,  LOW);
 
-  // startup blink on LED 16
-  for (int i = 0; i < 3; i++) {
-    digitalWrite(LED_ESPNOW, HIGH); delay(150);
-    digitalWrite(LED_ESPNOW, LOW);  delay(150);
-  }
-  Serial.println("LEDs OK");
+  // all 3 flash = booted clean
+  digitalWrite(LED_RED,   HIGH);
+  digitalWrite(LED_GREEN, HIGH);
+  digitalWrite(LED_BLUE,  HIGH);
+  delay(500);
+  digitalWrite(LED_RED,   LOW);
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_BLUE,  LOW);
+  delay(200);
 
-  // servo
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  boxServo.setPeriodHertz(50);
-  boxServo.attach(SERVO_PIN, 500, 2400);
-  boxServo.write(BOX_CLOSED);
-  Serial.println("Servo OK");
+  pinMode(LSW_PIN, INPUT_PULLUP);
+  pinMode(RSW_PIN, INPUT_PULLUP);
 
-  // motors - The new ESP32 Core v3 way
-  ledcAttach(L_FWD, 2000, 8);
-  ledcAttach(L_REV, 2000, 8);
-  ledcAttach(R_FWD, 2000, 8);
-  ledcAttach(R_REV, 2000, 8);
-  
-  stopMotors();
-  Serial.println("Motors OK");
+  for (int c = 0; c < NUM_COLS; c++) pinMode(colPins[c], INPUT_PULLUP);
+  for (int r = 0; r < NUM_ROWS; r++) pinMode(rowPins[r], INPUT_PULLUP);
 
-  // ESP-NOW
+  memset(btnCurrent,    false, sizeof(btnCurrent));
+  memset(btnPrev,       false, sizeof(btnPrev));
+  memset(btnPrevState,  false, sizeof(btnPrevState));
+  memset(btnDebounce,   0,     sizeof(btnDebounce));
+
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
+
   if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP-NOW FAILED");
-    while (true) {
-      digitalWrite(LED_ESPNOW, HIGH); delay(80);
-      digitalWrite(LED_ESPNOW, LOW);  delay(80);
-    }
+    Serial.println("ESP-NOW INIT FAILED");
+    while (true) { blinkLED(LED_RED, 1, 50, 50); }
   }
-  esp_now_register_recv_cb(onDataRecv);
-  Serial.println("ESP-NOW OK — listening for remote...");
+
+  // register broadcast peer
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, broadcastMAC, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+
+  Serial.println("ARCEE Remote Online — broadcasting.");
+  delay(200);
+  showJoyModeFeedback();
+  delay(300);
+  showBtnModeFeedback();
+  delay(300);
+  showSpeedFeedback();
 }
 
 // ─── LOOP ────────────────────────────────────────────────────
 void loop() {
+  memcpy(btnPrevState, btnCurrent, sizeof(btnCurrent));
+  scanMatrix();
 
-  // ── MODE BUTTON (edge detect, no repeat) ─────────────────
-  bool modeBtnNow = (digitalRead(MODE_BTN) == LOW);
-  if (modeBtnNow && !modeBtnWasPressed &&
-      millis() - modeBtnLast > MODE_DEBOUNCE) {
-    modeBtnLast = millis();
-    if (espnowMode) switchToWebServer();
-    else            switchToESPNow();
+  unsigned long now = millis();
+
+  // ── JOYSTICK CLICKS ──────────────────────────────────────
+  bool lswNow = (digitalRead(LSW_PIN) == LOW);
+  bool rswNow = (digitalRead(RSW_PIN) == LOW);
+
+  // only act if EXACTLY ONE is pressed
+  bool onlyLeft  = lswNow && !rswNow;
+  bool onlyRight = rswNow && !lswNow;
+
+  // Left click → cycle JOYSTICK mode (1→2→3→1)
+  if (onlyLeft && !lswWasPressed && now - lswLastPress > SW_DEBOUNCE) {
+    lswLastPress = now;
+    joyMode++;
+    if (joyMode > 3) joyMode = 1;
+    Serial.print("Joystick Mode: ");
+    Serial.println(joyMode);
+    showJoyModeFeedback();
   }
-  modeBtnWasPressed = modeBtnNow;
+  lswWasPressed = lswNow;
 
-  // ── STATUS LED ───────────────────────────────────────────
-  updateStatusLED();
+  // Right click → toggle BUTTON mode (1↔2)
+  if (onlyRight && !rswWasPressed && now - rswLastPress > SW_DEBOUNCE) {
+    rswLastPress = now;
+    btnMode = (btnMode == 1) ? 2 : 1;
+    Serial.print("Button Mode: ");
+    Serial.println(btnMode);
+    showBtnModeFeedback();
+  }
+  rswWasPressed = rswNow;
 
-  // ── ESP-NOW MODE ─────────────────────────────────────────
-  if (espnowMode) {
-    checkSignalLoss();
-    if (newData) {
-      newData = false;
-      applyPacket();
-      if (!latestPkt.policeMode) policeStep = 0;
+  // ── SPEED ────────────────────────────────────────────────
+  if (justPressed(0, 0)) {        // A = speed down
+    if (speedLevel > 1) {
+      speedLevel--;
+      Serial.print("Speed level: "); Serial.println(speedLevel);
+      showSpeedFeedback();
     }
-    if (latestPkt.policeMode) updatePolice();
+  }
+  if (justPressed(1, 3)) {        // P = speed up
+    if (speedLevel < 5) {
+      speedLevel++;
+      Serial.print("Speed level: "); Serial.println(speedLevel);
+      showSpeedFeedback();
+    }
   }
 
-  // ── WEBSERVER MODE ───────────────────────────────────────
-  else {
-    webServer.handleClient();
-    if (wsPoliceOn) updatePolice();
-    else            policeStep = 0;
+  // ── LIGHTS ───────────────────────────────────────────────
+  if (justPressed(3, 1)) { headOn   = !headOn;   Serial.print("Head: ");   Serial.println(headOn);   }
+  if (justPressed(2, 2)) { tailOn   = !tailOn;   Serial.print("Tail: ");   Serial.println(tailOn);   }
+  if (justPressed(2, 1)) { policeOn = !policeOn; Serial.print("Police: "); Serial.println(policeOn); }
+  if (justPressed(3, 2)) { boxOpen  = !boxOpen;  Serial.print("Box: ");    Serial.println(boxOpen);  }
+
+  // ── READ JOYSTICKS ───────────────────────────────────────
+  int lx = mapAxis(analogRead(LX_PIN), LX_CENTER);
+  int ly = mapAxis(analogRead(LY_PIN), LY_CENTER);
+  int rx = mapAxis(analogRead(RX_PIN), RX_CENTER);
+  int ry = mapAxis(analogRead(RY_PIN), RY_CENTER);
+
+  // ── JOYSTICK → MOTORS ────────────────────────────────────
+  int joyLeft = 0, joyRight = 0;
+
+  if (joyMode == 1) {
+    // RC: LY = throttle, LX = steer
+    joyLeft  = constrain(ly - lx, -100, 100);
+    joyRight = constrain(ly + lx, -100, 100);
   }
+  else if (joyMode == 2) {
+    // Tank: LX = left motor, RX = right motor
+    joyLeft  = lx;
+    joyRight = rx;
+  }
+  else {
+    // Single stick: RY = throttle, RX = steer
+    joyLeft  = constrain(ry - rx, -100, 100);
+    joyRight = constrain(ry + rx, -100, 100);
+  }
+
+  // ── BUTTONS → MOTORS ─────────────────────────────────────
+  int btnLeft = 0, btnRight = 0;
+
+  if (btnMode == 1) {
+    // UNIFIED SAFE
+    bool anyFwd = BTN_B || BTN_M;
+    bool anyRev = BTN_E || BTN_O;
+    bool anyL   = BTN_C;
+    bool anyR   = BTN_D || BTN_L || BTN_N;
+
+    if (anyFwd && !revLocked) { fwdLocked = true;  revLocked = false; }
+    if (anyRev && !fwdLocked) { revLocked = true;  fwdLocked = false; }
+    if (!anyFwd && !anyRev)   { fwdLocked = false; revLocked = false; }
+
+    int base = 0;
+    if (fwdLocked) base =  100;
+    if (revLocked) base = -100;
+
+    if      (anyL && !anyR) { btnLeft = base - 100; btnRight = base + 100; }
+    else if (anyR && !anyL) { btnLeft = base + 100; btnRight = base - 100; }
+    else                    { btnLeft = base;        btnRight = base;       }
+  }
+  else {
+    // INDEPENDENT
+    if      (BTN_B)                     btnLeft =  100;
+    else if (BTN_E)                     btnLeft = -100;
+    else if (BTN_C && !BTN_B && !BTN_E) btnLeft = -100;
+
+    if      (BTN_M)                     btnRight =  100;
+    else if (BTN_O)                     btnRight = -100;
+    else if (BTN_N && !BTN_M && !BTN_O) btnRight = -100;
+  }
+
+  // ── BLEND + SPEED ────────────────────────────────────────
+  int finalLeft  = constrain(joyLeft  + btnLeft,  -100, 100);
+  int finalRight = constrain(joyRight + btnRight, -100, 100);
+
+  int speedPct  = speedLevel * 20;
+  finalLeft     = (finalLeft  * speedPct) / 100;
+  finalRight    = (finalRight * speedPct) / 100;
+
+  // ── PACK AND SEND ────────────────────────────────────────
+  pkt.leftMotor  = (int8_t)finalLeft;
+  pkt.rightMotor = (int8_t)finalRight;
+  pkt.headlights = headOn;
+  pkt.taillights = tailOn;
+  pkt.policeMode = policeOn;
+  pkt.boxOpen    = boxOpen;
+  pkt.speedLevel = speedLevel;
+
+  sendPacket();
+  delay(20);
 }
